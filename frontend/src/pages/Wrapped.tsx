@@ -1,16 +1,25 @@
 /**
- * Setpoint Wrapped — year-end player recap, Spotify-Wrapped-inspired.
+ * Setpoint Wrapped — year-end player recap (public).
  *
- * Fetches /api/wrapped/:year/:player_id and renders a vertical sequence of bold
- * cards: hero, sessions played, gold medals, podium (with media gallery),
- * win rate + percentile, best teammate, top nemesis, and a share footer.
+ * Fetches /api/wrapped/:year/:player_id. Renders a vertical sequence of bold
+ * cards Spotify-Wrapped-style, plus hidden 1080x1920 "story" templates for
+ * each shareable card — tapping "Share" snapshots the story template to PNG
+ * via html-to-image and triggers a download, ready for Instagram Stories.
  *
- * The page is public — anyone with the URL can view it.
+ * New in this iteration:
+ *   - Top 3 teammates and top 3 nemeses (with avatars)
+ *   - Context lines + a special "both ally and nemesis" callout
+ *   - Five fun stats: favorite team, clutch round, best session,
+ *     most-faced opponent, perfect-round count
+ *   - Per-card Instagram story download via html-to-image
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
+import { toPng } from 'html-to-image'
 import api from '../lib/api'
+
+// ── Types ─────────────────────────────────────────────────────────────────────
 
 interface WrappedPlayer {
   id: string
@@ -22,16 +31,28 @@ interface WrappedPlayer {
 interface TeammateLike {
   id: string
   name: string
+  avatar_url: string | null
   games: number
   wins: number
-  losses?: number
+  losses: number
   win_pct: number
 }
 
-interface PodiumSessionMedia {
+interface FavoriteTeam { team: string; games: number; wins: number; win_pct: number }
+interface ClutchRound { round_number: number; games: number; wins: number; win_pct: number }
+interface BestSession {
+  session_id: string
+  date: string
+  total_wins: number
+  total_diff: number
+  place: number
+}
+interface PerfectRounds { count: number; total_rounds: number }
+
+interface PodiumMedia {
   url: string
   caption: string | null
-  media_type: string       // 'image' | 'youtube' | 'link'
+  media_type: string
   is_featured: boolean
 }
 
@@ -39,7 +60,7 @@ interface PodiumSession {
   session_id: string
   date: string
   place: number
-  media: PodiumSessionMedia[]
+  media: PodiumMedia[]
 }
 
 interface WrappedData {
@@ -53,37 +74,42 @@ interface WrappedData {
   win_rate: number
   win_rate_percentile: number
   peer_count: number
-  best_teammate: TeammateLike | null
-  top_nemesis: TeammateLike | null
+  best_teammates: TeammateLike[]
+  top_nemeses: TeammateLike[]
+  fun_stats: {
+    favorite_team: FavoriteTeam | null
+    clutch_round: ClutchRound | null
+    best_session: BestSession | null
+    most_faced: TeammateLike | null
+    perfect_rounds: PerfectRounds
+  }
   podium_sessions: PodiumSession[]
 }
 
-// ── Shared card wrapper ──────────────────────────────────────────────────────
+// ── Theme constants (shared between visible + story templates) ────────────────
 
-/**
- * Full-width Wrapped card. Alternates themes through the page via the `theme` prop.
- */
-function WrappedCard({
-  children,
-  theme = 'cream',
-}: {
-  children: React.ReactNode
-  theme?: 'cream' | 'primary' | 'gold' | 'rose'
-}) {
-  const themeClasses = {
-    cream:   'bg-cream text-primary',
-    primary: 'bg-primary text-cream-light',
-    gold:    'bg-[#D4A24C] text-primary',
-    rose:    'bg-[#C96A6A] text-cream-light',
-  }
-  return (
-    <section className={`py-16 px-6 ${themeClasses[theme]}`}>
-      <div className="max-w-2xl mx-auto">{children}</div>
-    </section>
-  )
+type Theme = 'cream' | 'primary' | 'gold' | 'rose' | 'aces' | 'kings' | 'queens'
+
+const THEME_CLASSES: Record<Theme, string> = {
+  cream:   'bg-cream text-primary',
+  primary: 'bg-primary text-cream-light',
+  gold:    'bg-[#D4A24C] text-primary',
+  rose:    'bg-[#C96A6A] text-cream-light',
+  aces:    'bg-[#E3B23C] text-primary',       // yellow
+  kings:   'bg-[#2E6EB5] text-cream-light',   // blue
+  queens:  'bg-[#7A3E9D] text-cream-light',   // purple
 }
 
-// ── Helper formatters ────────────────────────────────────────────────────────
+/** Map a team name string (Aces/Kings/Queens) to its theme key. */
+function teamTheme(team: string): Theme {
+  const t = team.toLowerCase()
+  if (t === 'aces')   return 'aces'
+  if (t === 'kings')  return 'kings'
+  if (t === 'queens') return 'queens'
+  return 'cream'
+}
+
+// ── Formatting helpers ────────────────────────────────────────────────────────
 
 function ordinalSuffix(n: number): string {
   const j = n % 10, k = n % 100
@@ -95,16 +121,148 @@ function ordinalSuffix(n: number): string {
 
 const PLACE_EMOJI: Record<number, string> = { 1: '🥇', 2: '🥈', 3: '🥉', 4: '🏅' }
 
-/**
- * Pulls the first image URL from a podium session's media list.
- * Returns null if the session only has non-image media (videos, links).
- */
-function firstImage(media: PodiumSessionMedia[]): string | null {
-  const img = media.find(m => m.media_type === 'image')
-  return img?.url ?? null
+function firstImage(media: PodiumMedia[]): string | null {
+  return media.find(m => m.media_type === 'image')?.url ?? null
 }
 
-// ── Page ─────────────────────────────────────────────────────────────────────
+function percentileTagline(p: number): string {
+  if (p >= 90) return 'Top of the court.'
+  if (p >= 75) return 'A regular closer.'
+  if (p >= 50) return 'Above the pack.'
+  if (p >= 25) return 'Mid-table grind.'
+  return 'Humble season. Rebuild year.'
+}
+
+// ── Small UI atoms ────────────────────────────────────────────────────────────
+
+/** Avatar with fallback to a colored circle + initial. */
+function Avatar({ url, name, size = 'md' }: { url: string | null; name: string; size?: 'sm' | 'md' | 'lg' }) {
+  const dims = { sm: 'w-8 h-8 text-sm', md: 'w-12 h-12 text-base', lg: 'w-20 h-20 text-2xl' }[size]
+  if (url) {
+    return <img src={url} alt={name} className={`${dims} rounded-full object-cover border-2 border-black/10`} />
+  }
+  return (
+    <div className={`${dims} rounded-full bg-black/10 border-2 border-black/10 flex items-center justify-center font-bold`}>
+      {name.charAt(0).toUpperCase()}
+    </div>
+  )
+}
+
+/** Normal full-width Wrapped section. */
+function WrappedCard({
+  children, theme = 'cream',
+}: { children: React.ReactNode; theme?: Theme }) {
+  return (
+    <section className={`py-16 px-6 ${THEME_CLASSES[theme]}`}>
+      <div className="max-w-2xl mx-auto">{children}</div>
+    </section>
+  )
+}
+
+// ── Story export plumbing ─────────────────────────────────────────────────────
+
+/**
+ * Hidden 1080x1920 story template placed far off-screen. Used as a snapshot
+ * source for Instagram Stories export. Content inside is sized to feel at home
+ * on a 9:16 phone canvas — big type, generous padding.
+ */
+function StoryTemplate({
+  innerRef, theme, children,
+}: {
+  innerRef: React.RefObject<HTMLDivElement | null>
+  theme: Theme
+  children: React.ReactNode
+}) {
+  return (
+    <div
+      ref={innerRef}
+      style={{
+        position: 'absolute',
+        left: '-10000px',
+        top: '0',
+        width: '1080px',
+        height: '1920px',
+        padding: '100px 90px',
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'center',
+        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
+      }}
+      className={THEME_CLASSES[theme]}
+    >
+      {children}
+    </div>
+  )
+}
+
+/** Download-to-phone button that snapshots a target story template. */
+function ShareButton({
+  targetRef, filename, theme = 'light',
+}: {
+  targetRef: React.RefObject<HTMLDivElement | null>
+  filename: string
+  theme?: 'light' | 'dark'
+}) {
+  const [busy, setBusy] = useState(false)
+  const [done, setDone] = useState(false)
+
+  async function handleClick() {
+    if (!targetRef.current || busy) return
+    setBusy(true)
+    try {
+      const dataUrl = await toPng(targetRef.current, { pixelRatio: 1, cacheBust: true })
+      const link = document.createElement('a')
+      link.download = filename.endsWith('.png') ? filename : `${filename}.png`
+      link.href = dataUrl
+      link.click()
+      setDone(true)
+      setTimeout(() => setDone(false), 2000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const styles = theme === 'light'
+    ? 'bg-primary text-cream-light hover:opacity-90'
+    : 'bg-cream-light text-primary hover:opacity-90'
+
+  return (
+    <button
+      onClick={handleClick}
+      disabled={busy}
+      className={`mt-6 ${styles} font-semibold px-5 py-2 rounded-lg text-sm transition-opacity disabled:opacity-60`}
+    >
+      {busy ? 'Rendering…' : done ? 'Saved ✓' : '📸 Share to Story'}
+    </button>
+  )
+}
+
+// ── Story content building blocks ─────────────────────────────────────────────
+
+/** A big centered stat on a story card. */
+function StoryHeadline({
+  kicker, big, sub, extra,
+}: { kicker: string; big: React.ReactNode; sub?: string; extra?: React.ReactNode }) {
+  return (
+    <div style={{ textAlign: 'left' }}>
+      <p style={{ fontSize: '32px', letterSpacing: '0.25em', textTransform: 'uppercase', opacity: 0.6, marginBottom: '40px' }}>
+        {kicker}
+      </p>
+      <div style={{ fontSize: '240px', fontWeight: 900, lineHeight: 0.95, marginBottom: '32px' }}>
+        {big}
+      </div>
+      {sub && (
+        <p style={{ fontSize: '56px', fontWeight: 700, lineHeight: 1.1 }}>{sub}</p>
+      )}
+      {extra && <div style={{ marginTop: '32px', fontSize: '36px', fontWeight: 500, opacity: 0.85 }}>{extra}</div>}
+      <p style={{ marginTop: '80px', fontSize: '28px', opacity: 0.5, letterSpacing: '0.2em', textTransform: 'uppercase' }}>
+        Setpoint Wrapped · 2026
+      </p>
+    </div>
+  )
+}
+
+// ── Page ──────────────────────────────────────────────────────────────────────
 
 export default function Wrapped() {
   const { year, playerId } = useParams<{ year: string; playerId: string }>()
@@ -112,6 +270,20 @@ export default function Wrapped() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+
+  // Story refs — one per shareable card
+  const heroStory       = useRef<HTMLDivElement>(null)
+  const sessionsStory   = useRef<HTMLDivElement>(null)
+  const goldStory       = useRef<HTMLDivElement>(null)
+  const podiumStory     = useRef<HTMLDivElement>(null)
+  const winRateStory    = useRef<HTMLDivElement>(null)
+  const teammatesStory  = useRef<HTMLDivElement>(null)
+  const nemesisStory    = useRef<HTMLDivElement>(null)
+  const favTeamStory    = useRef<HTMLDivElement>(null)
+  const clutchStory     = useRef<HTMLDivElement>(null)
+  const bestSessionStory = useRef<HTMLDivElement>(null)
+  const mostFacedStory  = useRef<HTMLDivElement>(null)
+  const perfectStory    = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!year || !playerId) return
@@ -128,29 +300,23 @@ export default function Wrapped() {
     })
   }
 
-  if (loading) {
-    return <div className="p-8 text-center text-gray-400">Loading your Wrapped…</div>
-  }
-  if (error || !data) {
-    return <div className="p-8 text-center text-red-500">{error ?? 'Not found.'}</div>
-  }
+  if (loading) return <div className="p-8 text-center text-gray-400">Loading your Wrapped…</div>
+  if (error || !data) return <div className="p-8 text-center text-red-500">{error ?? 'Not found.'}</div>
 
   const displayName = [data.player.name, data.player.last_name].filter(Boolean).join(' ')
-  const hasRevcoActivity = data.sessions_played > 0
+  const hasActivity = data.sessions_played > 0
 
-  // Images pulled from podium sessions — the gallery sprinkles these behind text
+  // Detect the "same person is both ally and nemesis" scenario for a special callout
+  const topTeammate = data.best_teammates[0] ?? null
+  const topNemesis  = data.top_nemeses[0] ?? null
+  const dualRole = topTeammate && topNemesis && topTeammate.id === topNemesis.id ? topTeammate : null
+
   const podiumImages = data.podium_sessions
     .map(s => ({ url: firstImage(s.media), place: s.place, date: s.date, session_id: s.session_id }))
     .filter((p): p is { url: string; place: number; date: string; session_id: string } => !!p.url)
 
-  // Percentile tagline: human-readable nudge based on percentile bucket
-  function percentileTagline(p: number): string {
-    if (p >= 90) return 'Top of the court.'
-    if (p >= 75) return 'A regular closer.'
-    if (p >= 50) return 'Above the pack.'
-    if (p >= 25) return 'Mid-table grind.'
-    return 'Humble season. Rebuild year.'
-  }
+  const fs = data.fun_stats
+  const favTheme: Theme = fs.favorite_team ? teamTheme(fs.favorite_team.team) : 'cream'
 
   return (
     <div className="bg-cream">
@@ -160,25 +326,16 @@ export default function Wrapped() {
         <p className="text-xs uppercase tracking-[0.3em] text-cream-light/60 mb-4">Setpoint Wrapped</p>
         <h1 className="text-6xl font-extrabold leading-none mb-6">{data.year}</h1>
         <div className="flex items-center gap-4">
-          {data.player.avatar_url ? (
-            <img
-              src={data.player.avatar_url}
-              alt={displayName}
-              className="w-16 h-16 rounded-full object-cover border-2 border-cream-light/40"
-            />
-          ) : (
-            <div className="w-16 h-16 rounded-full bg-cream-light/10 border-2 border-cream-light/40 flex items-center justify-center text-2xl font-bold">
-              {data.player.name.charAt(0).toUpperCase()}
-            </div>
-          )}
+          <Avatar url={data.player.avatar_url} name={data.player.name} size="lg" />
           <div>
             <p className="text-xs uppercase tracking-widest text-cream-light/60">This is</p>
             <p className="text-2xl font-bold">{displayName}</p>
           </div>
         </div>
+        <ShareButton targetRef={heroStory} filename={`wrapped-${data.year}-hero`} theme="dark" />
       </WrappedCard>
 
-      {!hasRevcoActivity ? (
+      {!hasActivity ? (
         <WrappedCard theme="cream">
           <h2 className="text-3xl font-bold mb-2">No revco sessions in {data.year}</h2>
           <p className="text-primary/60">Nothing to recap yet. See you on the court.</p>
@@ -192,9 +349,8 @@ export default function Wrapped() {
             <p className="text-2xl font-semibold mb-2">
               {data.sessions_played === 1 ? 'session' : 'Saturday sessions'}
             </p>
-            <p className="text-primary/60">
-              {data.total_games} games played · {data.total_wins} wins
-            </p>
+            <p className="text-primary/60">{data.total_games} games played · {data.total_wins} wins</p>
+            <ShareButton targetRef={sessionsStory} filename={`wrapped-${data.year}-sessions`} />
           </WrappedCard>
 
           {/* ── Gold medals ── */}
@@ -210,9 +366,10 @@ export default function Wrapped() {
               {data.gold_medals >= 2 && data.gold_medals < 5 && 'Winning habit.'}
               {data.gold_medals >= 5 && 'Standing at the top. Often.'}
             </p>
+            <ShareButton targetRef={goldStory} filename={`wrapped-${data.year}-gold`} />
           </WrappedCard>
 
-          {/* ── Podium finishes ── */}
+          {/* ── Podium finishes + gallery ── */}
           <WrappedCard theme="cream">
             <p className="text-sm uppercase tracking-widest text-primary/50 mb-6">On the podium</p>
             <p className="text-8xl font-extrabold leading-none mb-4">{data.podium_finishes}</p>
@@ -229,9 +386,7 @@ export default function Wrapped() {
                     <span className="text-2xl">{PLACE_EMOJI[s.place] ?? '🏅'}</span>
                     <div className="flex-1">
                       <p className="font-semibold">
-                        {new Date(s.date + 'T00:00:00').toLocaleDateString('en-US', {
-                          month: 'short', day: 'numeric',
-                        })}
+                        {new Date(s.date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
                       </p>
                       <p className="text-xs text-primary/60">{ordinalSuffix(s.place)} place</p>
                     </div>
@@ -256,6 +411,8 @@ export default function Wrapped() {
                 ))}
               </div>
             )}
+
+            <ShareButton targetRef={podiumStory} filename={`wrapped-${data.year}-podium`} />
           </WrappedCard>
 
           {/* ── Win rate + percentile ── */}
@@ -269,55 +426,225 @@ export default function Wrapped() {
               of the {data.peer_count} players who showed up this year.
             </p>
             <p className="text-lg font-semibold">{percentileTagline(data.win_rate_percentile)}</p>
+            <ShareButton targetRef={winRateStory} filename={`wrapped-${data.year}-winrate`} theme="dark" />
           </WrappedCard>
 
-          {/* ── Best teammate ── */}
-          {data.best_teammate && (
+          {/* ── Best teammates (top 3) ── */}
+          {data.best_teammates.length > 0 && (
             <WrappedCard theme="cream">
-              <p className="text-sm uppercase tracking-widest text-primary/50 mb-6">
-                Best teammate
-              </p>
+              <p className="text-sm uppercase tracking-widest text-primary/50 mb-6">Best teammates</p>
+
+              {/* #1 — big featured */}
               <Link
-                to={`/players/${data.best_teammate.id}`}
-                className="inline-block hover:opacity-80 transition-opacity"
+                to={`/players/${data.best_teammates[0].id}`}
+                className="flex items-center gap-4 hover:opacity-80 transition-opacity mb-4"
               >
-                <p className="text-5xl font-extrabold mb-4 underline underline-offset-4 decoration-primary/30">
-                  {data.best_teammate.name}
-                </p>
+                <Avatar url={data.best_teammates[0].avatar_url} name={data.best_teammates[0].name} size="lg" />
+                <div>
+                  <p className="text-4xl font-extrabold underline underline-offset-4 decoration-primary/30">
+                    {data.best_teammates[0].name}
+                  </p>
+                  <p className="text-xl font-semibold mt-1">{data.best_teammates[0].win_pct}% win rate together</p>
+                </div>
               </Link>
-              <p className="text-2xl font-semibold mb-2">
-                {data.best_teammate.win_pct}% together
+              <p className="text-primary/70 mb-6">
+                {data.best_teammates[0].wins}W–{data.best_teammates[0].losses}L in {data.best_teammates[0].games} games
+                on the same team. Carry energy.
               </p>
-              <p className="text-primary/60">
-                {data.best_teammate.wins}W in {data.best_teammate.games} games on the same team
-              </p>
+
+              {/* #2 and #3 */}
+              {data.best_teammates.length > 1 && (
+                <div className="space-y-2 border-t border-primary/10 pt-4">
+                  <p className="text-xs uppercase tracking-widest text-primary/50 mb-2">Also clicked with</p>
+                  {data.best_teammates.slice(1).map((t, idx) => (
+                    <Link
+                      key={t.id}
+                      to={`/players/${t.id}`}
+                      className="flex items-center gap-3 bg-white/70 hover:bg-white rounded-lg px-3 py-2 transition-colors"
+                    >
+                      <span className="text-sm font-bold text-primary/40 w-5">{idx + 2}</span>
+                      <Avatar url={t.avatar_url} name={t.name} size="sm" />
+                      <p className="flex-1 font-semibold">{t.name}</p>
+                      <p className="text-sm font-bold text-green-700">{t.win_pct}%</p>
+                      <p className="text-xs text-primary/50 w-16 text-right">{t.wins}W / {t.games}G</p>
+                    </Link>
+                  ))}
+                </div>
+              )}
+              <ShareButton targetRef={teammatesStory} filename={`wrapped-${data.year}-teammates`} />
             </WrappedCard>
           )}
 
-          {/* ── Top nemesis ── */}
-          {data.top_nemesis && (
+          {/* ── Top nemeses (top 3) ── */}
+          {data.top_nemeses.length > 0 && (
             <WrappedCard theme="rose">
-              <p className="text-sm uppercase tracking-widest text-cream-light/70 mb-6">
-                Your nemesis
-              </p>
+              <p className="text-sm uppercase tracking-widest text-cream-light/70 mb-6">Your nemesis</p>
+
               <Link
-                to={`/players/${data.top_nemesis.id}`}
-                className="inline-block hover:opacity-80 transition-opacity"
+                to={`/players/${data.top_nemeses[0].id}`}
+                className="flex items-center gap-4 hover:opacity-80 transition-opacity mb-4"
               >
-                <p className="text-5xl font-extrabold mb-4 underline underline-offset-4 decoration-cream-light/40">
-                  {data.top_nemesis.name}
-                </p>
+                <Avatar url={data.top_nemeses[0].avatar_url} name={data.top_nemeses[0].name} size="lg" />
+                <div>
+                  <p className="text-4xl font-extrabold underline underline-offset-4 decoration-cream-light/40">
+                    {data.top_nemeses[0].name}
+                  </p>
+                  <p className="text-xl font-semibold mt-1">Only {data.top_nemeses[0].win_pct}% against</p>
+                </div>
               </Link>
-              <p className="text-2xl font-semibold mb-2">
-                Only {data.top_nemesis.win_pct}% against
+              <p className="text-cream-light/80 mb-6">
+                They've beaten you {data.top_nemeses[0].losses} times. You've only taken {data.top_nemeses[0].wins}
+                {' '}off them. Study the tape.
               </p>
-              <p className="text-cream-light/80">
-                {data.top_nemesis.losses ?? 0}L in {data.top_nemesis.games} head-to-head games
-              </p>
+
+              {data.top_nemeses.length > 1 && (
+                <div className="space-y-2 border-t border-cream-light/20 pt-4">
+                  <p className="text-xs uppercase tracking-widest text-cream-light/70 mb-2">Also tough</p>
+                  {data.top_nemeses.slice(1).map((n, idx) => (
+                    <Link
+                      key={n.id}
+                      to={`/players/${n.id}`}
+                      className="flex items-center gap-3 bg-black/10 hover:bg-black/20 rounded-lg px-3 py-2 transition-colors"
+                    >
+                      <span className="text-sm font-bold text-cream-light/60 w-5">{idx + 2}</span>
+                      <Avatar url={n.avatar_url} name={n.name} size="sm" />
+                      <p className="flex-1 font-semibold">{n.name}</p>
+                      <p className="text-sm font-bold">{n.win_pct}%</p>
+                      <p className="text-xs opacity-70 w-16 text-right">{n.losses}L / {n.games}G</p>
+                    </Link>
+                  ))}
+                </div>
+              )}
+              <ShareButton targetRef={nemesisStory} filename={`wrapped-${data.year}-nemesis`} theme="dark" />
             </WrappedCard>
           )}
 
-          {/* ── Share ── */}
+          {/* ── Dual role callout: same person is both top teammate AND top nemesis ── */}
+          {dualRole && (
+            <WrappedCard theme="gold">
+              <p className="text-sm uppercase tracking-widest text-primary/60 mb-6">The plot twist</p>
+              <p className="text-3xl font-extrabold leading-tight mb-4">
+                {dualRole.name} is your biggest ally <em>and</em> your biggest headache.
+              </p>
+              <div className="grid grid-cols-2 gap-4 mt-4">
+                <div>
+                  <p className="text-xs uppercase tracking-widest text-primary/60 mb-1">Together</p>
+                  <p className="text-3xl font-extrabold">{topTeammate!.wins}–{topTeammate!.losses}</p>
+                  <p className="text-sm text-primary/60">{topTeammate!.win_pct}%</p>
+                </div>
+                <div>
+                  <p className="text-xs uppercase tracking-widest text-primary/60 mb-1">Head-to-head</p>
+                  <p className="text-3xl font-extrabold">{topNemesis!.wins}–{topNemesis!.losses}</p>
+                  <p className="text-sm text-primary/60">{topNemesis!.win_pct}%</p>
+                </div>
+              </div>
+            </WrappedCard>
+          )}
+
+          {/* ── Fun stat: favorite team ── */}
+          {fs.favorite_team && (
+            <WrappedCard theme={favTheme}>
+              <p className="text-sm uppercase tracking-widest opacity-70 mb-6">Your favorite team</p>
+              <p className="text-7xl font-extrabold leading-none mb-6">{fs.favorite_team.team}</p>
+              <p className="text-2xl font-semibold mb-2">{fs.favorite_team.win_pct}% win rate on this team</p>
+              <p className="opacity-80">
+                {fs.favorite_team.wins} wins in {fs.favorite_team.games} games wearing {fs.favorite_team.team}.
+              </p>
+              <ShareButton targetRef={favTeamStory} filename={`wrapped-${data.year}-favorite-team`} theme="dark" />
+            </WrappedCard>
+          )}
+
+          {/* ── Fun stat: clutch round ── */}
+          {fs.clutch_round && (
+            <WrappedCard theme="primary">
+              <p className="text-sm uppercase tracking-widest text-cream-light/60 mb-6">Your clutch round</p>
+              <p className="text-8xl font-extrabold leading-none mb-4">R{fs.clutch_round.round_number}</p>
+              <p className="text-2xl font-semibold mb-2">{fs.clutch_round.win_pct}% win rate</p>
+              <p className="text-cream-light/70">
+                Round {fs.clutch_round.round_number} is where your best self shows up —
+                {' '}{fs.clutch_round.wins}W in {fs.clutch_round.games} games.
+              </p>
+              <ShareButton targetRef={clutchStory} filename={`wrapped-${data.year}-clutch`} theme="dark" />
+            </WrappedCard>
+          )}
+
+          {/* ── Fun stat: best session ── */}
+          {fs.best_session && (
+            <WrappedCard theme="cream">
+              <p className="text-sm uppercase tracking-widest text-primary/50 mb-6">Best session</p>
+              <Link
+                to={`/sessions/${fs.best_session.session_id}`}
+                className="inline-block hover:opacity-80 transition-opacity"
+              >
+                <p className="text-4xl font-extrabold mb-3 underline underline-offset-4 decoration-primary/30">
+                  {new Date(fs.best_session.date + 'T00:00:00').toLocaleDateString('en-US', {
+                    weekday: 'long', month: 'long', day: 'numeric',
+                  })}
+                </p>
+              </Link>
+              <div className="grid grid-cols-3 gap-4 mt-4">
+                <div>
+                  <p className="text-4xl font-extrabold">{fs.best_session.total_wins}</p>
+                  <p className="text-xs uppercase tracking-widest text-primary/60">wins</p>
+                </div>
+                <div>
+                  <p className="text-4xl font-extrabold">
+                    {fs.best_session.total_diff >= 0 ? '+' : ''}{fs.best_session.total_diff}
+                  </p>
+                  <p className="text-xs uppercase tracking-widest text-primary/60">point diff</p>
+                </div>
+                <div>
+                  <p className="text-4xl font-extrabold">{PLACE_EMOJI[fs.best_session.place] ?? fs.best_session.place}</p>
+                  <p className="text-xs uppercase tracking-widest text-primary/60">{ordinalSuffix(fs.best_session.place)}</p>
+                </div>
+              </div>
+              <ShareButton targetRef={bestSessionStory} filename={`wrapped-${data.year}-best-session`} />
+            </WrappedCard>
+          )}
+
+          {/* ── Fun stat: most faced ── */}
+          {fs.most_faced && (
+            <WrappedCard theme="rose">
+              <p className="text-sm uppercase tracking-widest text-cream-light/70 mb-6">Most-faced opponent</p>
+              <Link
+                to={`/players/${fs.most_faced.id}`}
+                className="flex items-center gap-4 hover:opacity-80 transition-opacity mb-4"
+              >
+                <Avatar url={fs.most_faced.avatar_url} name={fs.most_faced.name} size="lg" />
+                <div>
+                  <p className="text-4xl font-extrabold underline underline-offset-4 decoration-cream-light/40">
+                    {fs.most_faced.name}
+                  </p>
+                  <p className="text-xl font-semibold mt-1">{fs.most_faced.games} head-to-head games</p>
+                </div>
+              </Link>
+              <p className="text-cream-light/80">
+                Your most frequent rival across the net. Record: {fs.most_faced.wins}W–{fs.most_faced.losses}L
+                ({fs.most_faced.win_pct}%).
+              </p>
+              <ShareButton targetRef={mostFacedStory} filename={`wrapped-${data.year}-most-faced`} theme="dark" />
+            </WrappedCard>
+          )}
+
+          {/* ── Fun stat: perfect rounds ── */}
+          {fs.perfect_rounds.total_rounds > 0 && (
+            <WrappedCard theme="gold">
+              <p className="text-sm uppercase tracking-widest text-primary/60 mb-6">Perfect rounds</p>
+              <p className="text-8xl font-extrabold leading-none mb-4">{fs.perfect_rounds.count}</p>
+              <p className="text-xl font-semibold mb-2">2-0 round sweeps</p>
+              <p className="text-primary/70">
+                Out of {fs.perfect_rounds.total_rounds} rounds, you went flawless in {fs.perfect_rounds.count}.
+                {' '}
+                {fs.perfect_rounds.count === 0 && 'Elusive. Next year.'}
+                {fs.perfect_rounds.count > 0 && fs.perfect_rounds.count < 5 && 'The rare sweep.'}
+                {fs.perfect_rounds.count >= 5 && fs.perfect_rounds.count < 15 && 'A knack for closing rounds.'}
+                {fs.perfect_rounds.count >= 15 && 'Serial finisher.'}
+              </p>
+              <ShareButton targetRef={perfectStory} filename={`wrapped-${data.year}-perfect-rounds`} theme="dark" />
+            </WrappedCard>
+          )}
+
+          {/* ── Share footer ── */}
           <WrappedCard theme="primary">
             <p className="text-sm uppercase tracking-widest text-cream-light/60 mb-4">That's your {data.year}</p>
             <h2 className="text-4xl font-extrabold mb-8">See you on the court.</h2>
@@ -338,6 +665,213 @@ export default function Wrapped() {
           </WrappedCard>
         </>
       )}
+
+      {/* ─── Hidden story templates (1080x1920, used as snapshot sources) ─── */}
+
+      <StoryTemplate innerRef={heroStory} theme="primary">
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '48px' }}>
+          <p style={{ fontSize: '36px', letterSpacing: '0.3em', textTransform: 'uppercase', opacity: 0.6 }}>
+            Setpoint Wrapped
+          </p>
+          <p style={{ fontSize: '360px', fontWeight: 900, lineHeight: 0.9 }}>{data.year}</p>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '32px', marginTop: '32px' }}>
+            {data.player.avatar_url ? (
+              <img
+                src={data.player.avatar_url}
+                alt=""
+                crossOrigin="anonymous"
+                style={{ width: '140px', height: '140px', borderRadius: '50%', objectFit: 'cover' }}
+              />
+            ) : null}
+            <div>
+              <p style={{ fontSize: '32px', opacity: 0.6, textTransform: 'uppercase', letterSpacing: '0.2em' }}>This is</p>
+              <p style={{ fontSize: '72px', fontWeight: 800, marginTop: '8px' }}>{displayName}</p>
+            </div>
+          </div>
+        </div>
+      </StoryTemplate>
+
+      {hasActivity && (
+        <>
+          <StoryTemplate innerRef={sessionsStory} theme="cream">
+            <StoryHeadline
+              kicker="You showed up for"
+              big={data.sessions_played}
+              sub="Saturday sessions"
+              extra={<>{data.total_games} games · {data.total_wins} wins</>}
+            />
+          </StoryTemplate>
+
+          <StoryTemplate innerRef={goldStory} theme="gold">
+            <StoryHeadline
+              kicker="Gold medals"
+              big={<>{data.gold_medals} 🥇</>}
+              sub={
+                data.gold_medals === 0 ? 'Chasing the top.' :
+                data.gold_medals === 1 ? 'One for the case.' :
+                data.gold_medals < 5 ? 'Winning habit.' :
+                'Standing at the top. Often.'
+              }
+            />
+          </StoryTemplate>
+
+          <StoryTemplate innerRef={podiumStory} theme="cream">
+            <StoryHeadline
+              kicker="On the podium"
+              big={data.podium_finishes}
+              sub="top-4 finishes"
+            />
+          </StoryTemplate>
+
+          <StoryTemplate innerRef={winRateStory} theme="primary">
+            <StoryHeadline
+              kicker="Win rate"
+              big={<>{data.win_rate}%</>}
+              sub={`Beat ${data.win_rate_percentile}% of players this year`}
+              extra={percentileTagline(data.win_rate_percentile)}
+            />
+          </StoryTemplate>
+
+          {data.best_teammates.length > 0 && (
+            <StoryTemplate innerRef={teammatesStory} theme="cream">
+              <div>
+                <p style={{ fontSize: '32px', letterSpacing: '0.25em', textTransform: 'uppercase', opacity: 0.6, marginBottom: '40px' }}>
+                  Best teammate
+                </p>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '36px', marginBottom: '48px' }}>
+                  {data.best_teammates[0].avatar_url ? (
+                    <img
+                      src={data.best_teammates[0].avatar_url}
+                      alt=""
+                      crossOrigin="anonymous"
+                      style={{ width: '160px', height: '160px', borderRadius: '50%', objectFit: 'cover' }}
+                    />
+                  ) : null}
+                  <p style={{ fontSize: '96px', fontWeight: 900, lineHeight: 1 }}>{data.best_teammates[0].name}</p>
+                </div>
+                <p style={{ fontSize: '140px', fontWeight: 900, lineHeight: 1, marginBottom: '16px' }}>
+                  {data.best_teammates[0].win_pct}%
+                </p>
+                <p style={{ fontSize: '40px', fontWeight: 600, opacity: 0.8 }}>
+                  {data.best_teammates[0].wins}W–{data.best_teammates[0].losses}L together ({data.best_teammates[0].games} games)
+                </p>
+                <p style={{ marginTop: '80px', fontSize: '28px', opacity: 0.5, letterSpacing: '0.2em', textTransform: 'uppercase' }}>
+                  Setpoint Wrapped · {data.year}
+                </p>
+              </div>
+            </StoryTemplate>
+          )}
+
+          {data.top_nemeses.length > 0 && (
+            <StoryTemplate innerRef={nemesisStory} theme="rose">
+              <div>
+                <p style={{ fontSize: '32px', letterSpacing: '0.25em', textTransform: 'uppercase', opacity: 0.6, marginBottom: '40px' }}>
+                  Your nemesis
+                </p>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '36px', marginBottom: '48px' }}>
+                  {data.top_nemeses[0].avatar_url ? (
+                    <img
+                      src={data.top_nemeses[0].avatar_url}
+                      alt=""
+                      crossOrigin="anonymous"
+                      style={{ width: '160px', height: '160px', borderRadius: '50%', objectFit: 'cover' }}
+                    />
+                  ) : null}
+                  <p style={{ fontSize: '96px', fontWeight: 900, lineHeight: 1 }}>{data.top_nemeses[0].name}</p>
+                </div>
+                <p style={{ fontSize: '140px', fontWeight: 900, lineHeight: 1, marginBottom: '16px' }}>
+                  {data.top_nemeses[0].win_pct}%
+                </p>
+                <p style={{ fontSize: '40px', fontWeight: 600, opacity: 0.85 }}>
+                  Only {data.top_nemeses[0].wins}W against them in {data.top_nemeses[0].games} games
+                </p>
+                <p style={{ marginTop: '80px', fontSize: '28px', opacity: 0.6, letterSpacing: '0.2em', textTransform: 'uppercase' }}>
+                  Setpoint Wrapped · {data.year}
+                </p>
+              </div>
+            </StoryTemplate>
+          )}
+
+          {fs.favorite_team && (
+            <StoryTemplate innerRef={favTeamStory} theme={favTheme}>
+              <StoryHeadline
+                kicker="Your favorite team"
+                big={fs.favorite_team.team}
+                sub={`${fs.favorite_team.win_pct}% win rate`}
+                extra={<>{fs.favorite_team.wins} wins in {fs.favorite_team.games} games</>}
+              />
+            </StoryTemplate>
+          )}
+
+          {fs.clutch_round && (
+            <StoryTemplate innerRef={clutchStory} theme="primary">
+              <StoryHeadline
+                kicker="Your clutch round"
+                big={<>Round {fs.clutch_round.round_number}</>}
+                sub={`${fs.clutch_round.win_pct}% win rate`}
+                extra={<>{fs.clutch_round.wins}W in {fs.clutch_round.games} games</>}
+              />
+            </StoryTemplate>
+          )}
+
+          {fs.best_session && (
+            <StoryTemplate innerRef={bestSessionStory} theme="cream">
+              <StoryHeadline
+                kicker="Best session"
+                big={
+                  <span style={{ fontSize: '140px' }}>
+                    {new Date(fs.best_session.date + 'T00:00:00').toLocaleDateString('en-US', {
+                      month: 'long', day: 'numeric',
+                    })}
+                  </span>
+                }
+                sub={`${fs.best_session.total_wins} wins · ${fs.best_session.total_diff >= 0 ? '+' : ''}${fs.best_session.total_diff} point diff`}
+                extra={<>{PLACE_EMOJI[fs.best_session.place] ?? ''} {ordinalSuffix(fs.best_session.place)} place</>}
+              />
+            </StoryTemplate>
+          )}
+
+          {fs.most_faced && (
+            <StoryTemplate innerRef={mostFacedStory} theme="rose">
+              <div>
+                <p style={{ fontSize: '32px', letterSpacing: '0.25em', textTransform: 'uppercase', opacity: 0.6, marginBottom: '40px' }}>
+                  Most-faced opponent
+                </p>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '36px', marginBottom: '48px' }}>
+                  {fs.most_faced.avatar_url ? (
+                    <img
+                      src={fs.most_faced.avatar_url}
+                      alt=""
+                      crossOrigin="anonymous"
+                      style={{ width: '160px', height: '160px', borderRadius: '50%', objectFit: 'cover' }}
+                    />
+                  ) : null}
+                  <p style={{ fontSize: '96px', fontWeight: 900, lineHeight: 1 }}>{fs.most_faced.name}</p>
+                </div>
+                <p style={{ fontSize: '200px', fontWeight: 900, lineHeight: 1, marginBottom: '16px' }}>
+                  {fs.most_faced.games}
+                </p>
+                <p style={{ fontSize: '40px', fontWeight: 600, opacity: 0.85 }}>head-to-head games</p>
+                <p style={{ marginTop: '80px', fontSize: '28px', opacity: 0.6, letterSpacing: '0.2em', textTransform: 'uppercase' }}>
+                  Setpoint Wrapped · {data.year}
+                </p>
+              </div>
+            </StoryTemplate>
+          )}
+
+          {fs.perfect_rounds.total_rounds > 0 && (
+            <StoryTemplate innerRef={perfectStory} theme="gold">
+              <StoryHeadline
+                kicker="Perfect rounds"
+                big={fs.perfect_rounds.count}
+                sub="2-0 round sweeps"
+                extra={<>Out of {fs.perfect_rounds.total_rounds} rounds played</>}
+              />
+            </StoryTemplate>
+          )}
+        </>
+      )}
+
     </div>
   )
 }
