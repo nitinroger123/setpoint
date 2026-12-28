@@ -73,6 +73,7 @@ backend/
     pool_playoff_director.py — /api/director/pool: PIN-gated pool+bracket director workflow
     auth.py                  — /api/auth: magic link, claim profile
     me.py                    — /api/me: JWT-validated player self-service
+    wrapped.py               — /api/wrapped: Spotify-Wrapped-style year-end player recap
   schemas/
     session.py               — SessionCreate, SessionOut (with pool+bracket metadata fields)
     pool_playoff.py          — All pool+bracket Pydantic models
@@ -259,8 +260,8 @@ The director mentioned wanting to enter the number of available courts when sett
 ### Button style consistency (backlog)
 All director and player-facing buttons should be standardized to a two-weight outline system (no heavy filled non-primary buttons). Would touch Director.tsx, DirectorSession.tsx, DirectorPoolPlayoff.tsx, DirectorPlayers.tsx, PlayerDashboard.tsx, Login.tsx, Claim.tsx, Players.tsx.
 
-### Setpoint Wrapped (in progress)
-Spotify-Wrapped-style year-end recap per player. Scope: `/wrapped/2026/:player_id` page + `GET /api/wrapped/2026/:player_id` backend endpoint. Aggregates 2026 sessions played, gold medals, podium finishes (place <= 4), best teammate, top nemesis, and win-rate percentile vs other 2026 players. Pulls photos from `session_media` for podium sessions. Public link.
+### Setpoint Wrapped (live)
+Spotify-Wrapped-style year-end recap per player. Route: `/wrapped/:year/:playerId` (public). Backend: `GET /api/wrapped/:year/:playerId` → `backend/routers/wrapped.py`. Scope: revco round-robin sessions in the given calendar year. Returns sessions played, gold medals, podium finishes (place <= 4), best teammate, top nemesis, and win-rate percentile vs all other players who played that year. Podium sessions include their attached `session_media` (photos + youtube videos) so the UI can sprinkle multimedia into the recap. Min games thresholds: teammate = 4, nemesis = 3.
 
 ### YouTube channel import
 `scripts/import_youtube_videos.py` ingests revco game videos from a public YouTube channel into `session_media`. Matches titles with pattern `revco <date> game N` to Setpoint sessions by date. Requires `YOUTUBE_API_KEY` in `backend/.env` (free YouTube Data API v3 key from Google Cloud Console). Rules: skips any session that already has YouTube media (append protection); never sets `is_featured`.

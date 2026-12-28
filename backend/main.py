@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from routers import players, sessions, games, series, director, auth, me
 from routers import pool_playoff, pool_playoff_director
+from routers import wrapped
 
 app = FastAPI(title="Setpoint API", version="0.1.0")
 
@@ -24,6 +25,8 @@ app.include_router(me.router, prefix="/api/me", tags=["me"])
 app.include_router(pool_playoff.router, prefix="/api/pool", tags=["pool-playoff"])
 # Pool play + bracket director endpoints (PIN-protected)
 app.include_router(pool_playoff_director.router, prefix="/api/director/pool", tags=["pool-playoff-director"])
+# Setpoint Wrapped — year-end player recap
+app.include_router(wrapped.router, prefix="/api/wrapped", tags=["wrapped"])
 
 @app.get("/")
 def root():

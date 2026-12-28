@@ -13,6 +13,7 @@ import Login from './pages/Login'
 import Claim from './pages/Claim'
 import PlayerDashboard from './pages/PlayerDashboard'
 import Terms from './pages/Terms'
+import Wrapped from './pages/Wrapped'
 import { AuthProvider, useAuth } from './context/AuthContext'
 
 /**
@@ -153,6 +154,8 @@ export default function App() {
               {/* Public pool+playoff session view */}
               <Route path="/pool/:id" element={<PoolPlayoffDetail />} />
               <Route path="/terms" element={<Terms />} />
+              {/* Setpoint Wrapped: /wrapped/2026/:playerId */}
+              <Route path="/wrapped/:year/:playerId" element={<Wrapped />} />
             </Routes>
           </main>
 
