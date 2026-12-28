@@ -207,6 +207,9 @@ Top seeds from different pools are separated so pool-mates can't meet until late
 ### `pool_playoff_helper.py` has no DB calls
 All pool+bracket logic (standings computation, bracket seeding, bracket structure generation, score validation) is pure Python. DB calls happen in the routers. This makes the logic testable and reusable.
 
+### Standings use competition ranking (1, 2, 2, 4, 5), not dense ranking
+`compute_live_standings()` ranks tied players at the same place and skips subsequent numbers by the size of the tie group. Example: 5 players tied for 2nd produces places `[1, 2, 2, 2, 2, 2, 7, 8, ...]`, not `[1, 2, 2, 2, 2, 2, 3, 4, ...]`. This naturally caps the podium at 4 medals — the frontend filters on `place <= 4`, so a tie that extends past the podium gets the medal but nothing below does. Historical data pre-dating this fix was backfilled by `scripts/fix_place_ranking.py`.
+
 ### `config.py` centralizes format constants
 All round-robin format numbers (roster size, team count, rounds per session, etc.) live in `backend/config.py`. Import from there, don't hardcode.
 

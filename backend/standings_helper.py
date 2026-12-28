@@ -43,11 +43,16 @@ def compute_live_standings(session_id: str, sb) -> list:
                 stats[pid]["diff"] += player_diff
 
     sorted_standings = sorted(stats.values(), key=lambda x: (-x["wins"], -x["diff"]))
+    # Competition ranking (1, 2, 2, 4, 5...): tied players share a place, and the
+    # next distinct player skips ahead by the size of the tie group. This ensures
+    # medals naturally cap at 4 unless the tie extends past the podium — e.g. a
+    # 5-way tie for 2nd gives 1 first + 5 seconds (place=2) + no 3rd/4th because
+    # the next person is place=7.
     place = 1
     for i, s in enumerate(sorted_standings):
         if i > 0:
             prev = sorted_standings[i - 1]
             if s["wins"] != prev["wins"] or s["diff"] != prev["diff"]:
-                place += 1
+                place = i + 1
         s["place"] = place
     return sorted_standings

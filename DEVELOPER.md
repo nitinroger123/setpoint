@@ -781,6 +781,9 @@ There is no migration runner. After writing a `.sql` file in `supabase/migration
 ### `session_standings` is the leaderboard source of truth
 Don't query `game_results` for leaderboard or profile totals. `session_standings` has one clean row per player per session with pre-computed `total_wins`, `total_diff`, and `place`. It's written by `complete_session()` in `director.py`.
 
+### Standings use competition ranking (1, 2, 2, 4, ...), not dense (1, 2, 2, 3, ...)
+Ties in `compute_live_standings()` share a place and the next distinct player skips by the tie size. The medal count (1st/2nd/3rd/4th) therefore caps at 4 naturally unless a tie absorbs the podium (e.g. 5-way tie for 2nd = 1 first + 5 seconds, no 3rd or 4th). The frontend `groupBySeries()` filters on `place <= 4` so medals flow from the rank directly. If you modify ranking logic, re-run `scripts/fix_place_ranking.py` to backfill.
+
 ### Supabase JWT key format
 The Python `supabase` SDK only accepts the legacy `eyJ...` JWT format. Don't use `sb_secret_` format keys even if Supabase suggests them.
 
