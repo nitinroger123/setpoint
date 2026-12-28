@@ -195,31 +195,51 @@ function StoryTemplate({
   )
 }
 
-/** Download-to-phone button that snapshots a target story template. */
-function ShareButton({
-  targetRef, filename, theme = 'light',
+/**
+ * Download every available story card in sequence as individual PNGs.
+ * The user then picks which ones to post in Instagram's story composer
+ * (IG lets you multi-select from camera roll).
+ */
+function DownloadAllButton({
+  refs, year, theme = 'light',
 }: {
-  targetRef: React.RefObject<HTMLDivElement | null>
-  filename: string
+  refs: { ref: React.RefObject<HTMLDivElement | null>; name: string }[]
+  year: number
   theme?: 'light' | 'dark'
 }) {
   const [busy, setBusy] = useState(false)
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
   const [done, setDone] = useState(false)
 
   async function handleClick() {
-    if (!targetRef.current || busy) return
+    if (busy) return
+    const active = refs.filter(r => r.ref.current)
+    if (!active.length) return
+
     setBusy(true)
-    try {
-      const dataUrl = await toPng(targetRef.current, { pixelRatio: 1, cacheBust: true })
-      const link = document.createElement('a')
-      link.download = filename.endsWith('.png') ? filename : `${filename}.png`
-      link.href = dataUrl
-      link.click()
-      setDone(true)
-      setTimeout(() => setDone(false), 2000)
-    } finally {
-      setBusy(false)
+    setProgress({ done: 0, total: active.length })
+
+    for (let i = 0; i < active.length; i++) {
+      const { ref, name } = active[i]
+      if (!ref.current) continue
+      try {
+        const dataUrl = await toPng(ref.current, { pixelRatio: 1, cacheBust: true })
+        const link = document.createElement('a')
+        link.download = `setpoint-wrapped-${year}-${String(i + 1).padStart(2, '0')}-${name}.png`
+        link.href = dataUrl
+        link.click()
+        // Small delay so the browser handles each download cleanly (and doesn't block the batch)
+        await new Promise(resolve => setTimeout(resolve, 250))
+        setProgress({ done: i + 1, total: active.length })
+      } catch {
+        // Skip failures silently; the user can retry
+      }
     }
+
+    setBusy(false)
+    setProgress(null)
+    setDone(true)
+    setTimeout(() => setDone(false), 3000)
   }
 
   const styles = theme === 'light'
@@ -230,9 +250,11 @@ function ShareButton({
     <button
       onClick={handleClick}
       disabled={busy}
-      className={`mt-6 ${styles} font-semibold px-5 py-2 rounded-lg text-sm transition-opacity disabled:opacity-60`}
+      className={`${styles} font-semibold px-6 py-3 rounded-lg transition-opacity disabled:opacity-60`}
     >
-      {busy ? 'Rendering…' : done ? 'Saved ✓' : '📸 Share to Story'}
+      {busy && progress ? `Saving ${progress.done} of ${progress.total}…`
+        : done ? 'Downloaded ✓ Open your Photos to share'
+        : '📸 Download all story cards'}
     </button>
   )
 }
@@ -318,6 +340,23 @@ export default function Wrapped() {
   const fs = data.fun_stats
   const favTheme: Theme = fs.favorite_team ? teamTheme(fs.favorite_team.team) : 'cream'
 
+  // Ordered list of every story card that can be exported. Entries whose data is
+  // missing just render null refs and get skipped at download time.
+  const storyCards = [
+    { ref: heroStory,        name: 'hero' },
+    { ref: sessionsStory,    name: 'sessions' },
+    { ref: goldStory,        name: 'gold-medals' },
+    { ref: podiumStory,      name: 'podium' },
+    { ref: winRateStory,     name: 'win-rate' },
+    { ref: teammatesStory,   name: 'best-teammate' },
+    { ref: nemesisStory,     name: 'nemesis' },
+    { ref: favTeamStory,     name: 'favorite-team' },
+    { ref: clutchStory,      name: 'clutch-round' },
+    { ref: bestSessionStory, name: 'best-session' },
+    { ref: mostFacedStory,   name: 'most-faced' },
+    { ref: perfectStory,     name: 'perfect-rounds' },
+  ]
+
   return (
     <div className="bg-cream">
 
@@ -332,7 +371,14 @@ export default function Wrapped() {
             <p className="text-2xl font-bold">{displayName}</p>
           </div>
         </div>
-        <ShareButton targetRef={heroStory} filename={`wrapped-${data.year}-hero`} theme="dark" />
+        {hasActivity && (
+          <div className="mt-8">
+            <DownloadAllButton refs={storyCards} year={data.year} theme="dark" />
+            <p className="text-xs text-cream-light/50 mt-3">
+              Downloads every card as a PNG. Pick what you want in Instagram Stories.
+            </p>
+          </div>
+        )}
       </WrappedCard>
 
       {!hasActivity ? (
@@ -350,7 +396,6 @@ export default function Wrapped() {
               {data.sessions_played === 1 ? 'session' : 'Saturday sessions'}
             </p>
             <p className="text-primary/60">{data.total_games} games played · {data.total_wins} wins</p>
-            <ShareButton targetRef={sessionsStory} filename={`wrapped-${data.year}-sessions`} />
           </WrappedCard>
 
           {/* ── Gold medals ── */}
@@ -366,7 +411,6 @@ export default function Wrapped() {
               {data.gold_medals >= 2 && data.gold_medals < 5 && 'Winning habit.'}
               {data.gold_medals >= 5 && 'Standing at the top. Often.'}
             </p>
-            <ShareButton targetRef={goldStory} filename={`wrapped-${data.year}-gold`} />
           </WrappedCard>
 
           {/* ── Podium finishes + gallery ── */}
@@ -411,8 +455,6 @@ export default function Wrapped() {
                 ))}
               </div>
             )}
-
-            <ShareButton targetRef={podiumStory} filename={`wrapped-${data.year}-podium`} />
           </WrappedCard>
 
           {/* ── Win rate + percentile ── */}
@@ -426,7 +468,6 @@ export default function Wrapped() {
               of the {data.peer_count} players who showed up this year.
             </p>
             <p className="text-lg font-semibold">{percentileTagline(data.win_rate_percentile)}</p>
-            <ShareButton targetRef={winRateStory} filename={`wrapped-${data.year}-winrate`} theme="dark" />
           </WrappedCard>
 
           {/* ── Best teammates (top 3) ── */}
@@ -471,7 +512,6 @@ export default function Wrapped() {
                   ))}
                 </div>
               )}
-              <ShareButton targetRef={teammatesStory} filename={`wrapped-${data.year}-teammates`} />
             </WrappedCard>
           )}
 
@@ -515,7 +555,6 @@ export default function Wrapped() {
                   ))}
                 </div>
               )}
-              <ShareButton targetRef={nemesisStory} filename={`wrapped-${data.year}-nemesis`} theme="dark" />
             </WrappedCard>
           )}
 
@@ -550,7 +589,6 @@ export default function Wrapped() {
               <p className="opacity-80">
                 {fs.favorite_team.wins} wins in {fs.favorite_team.games} games wearing {fs.favorite_team.team}.
               </p>
-              <ShareButton targetRef={favTeamStory} filename={`wrapped-${data.year}-favorite-team`} theme="dark" />
             </WrappedCard>
           )}
 
@@ -564,7 +602,6 @@ export default function Wrapped() {
                 Round {fs.clutch_round.round_number} is where your best self shows up —
                 {' '}{fs.clutch_round.wins}W in {fs.clutch_round.games} games.
               </p>
-              <ShareButton targetRef={clutchStory} filename={`wrapped-${data.year}-clutch`} theme="dark" />
             </WrappedCard>
           )}
 
@@ -598,7 +635,6 @@ export default function Wrapped() {
                   <p className="text-xs uppercase tracking-widest text-primary/60">{ordinalSuffix(fs.best_session.place)}</p>
                 </div>
               </div>
-              <ShareButton targetRef={bestSessionStory} filename={`wrapped-${data.year}-best-session`} />
             </WrappedCard>
           )}
 
@@ -622,7 +658,6 @@ export default function Wrapped() {
                 Your most frequent rival across the net. Record: {fs.most_faced.wins}W–{fs.most_faced.losses}L
                 ({fs.most_faced.win_pct}%).
               </p>
-              <ShareButton targetRef={mostFacedStory} filename={`wrapped-${data.year}-most-faced`} theme="dark" />
             </WrappedCard>
           )}
 
@@ -640,7 +675,6 @@ export default function Wrapped() {
                 {fs.perfect_rounds.count >= 5 && fs.perfect_rounds.count < 15 && 'A knack for closing rounds.'}
                 {fs.perfect_rounds.count >= 15 && 'Serial finisher.'}
               </p>
-              <ShareButton targetRef={perfectStory} filename={`wrapped-${data.year}-perfect-rounds`} theme="dark" />
             </WrappedCard>
           )}
 
@@ -648,18 +682,19 @@ export default function Wrapped() {
           <WrappedCard theme="primary">
             <p className="text-sm uppercase tracking-widest text-cream-light/60 mb-4">That's your {data.year}</p>
             <h2 className="text-4xl font-extrabold mb-8">See you on the court.</h2>
-            <div className="flex flex-wrap gap-3">
+            <div className="flex flex-wrap gap-3 items-start">
+              <DownloadAllButton refs={storyCards} year={data.year} theme="dark" />
               <button
                 onClick={copyShareLink}
-                className="bg-cream-light text-primary font-semibold px-6 py-3 rounded-lg hover:opacity-90 transition-opacity"
+                className="bg-transparent border-2 border-cream-light/40 text-cream-light font-semibold px-6 py-3 rounded-lg hover:bg-cream-light/10 transition-colors"
               >
-                {copied ? 'Link copied ✓' : 'Share link'}
+                {copied ? 'Link copied ✓' : 'Copy link'}
               </button>
               <Link
                 to={`/players/${data.player.id}`}
                 className="bg-transparent border-2 border-cream-light/40 text-cream-light font-semibold px-6 py-3 rounded-lg hover:bg-cream-light/10 transition-colors"
               >
-                View full profile
+                Full profile
               </Link>
             </div>
           </WrappedCard>
