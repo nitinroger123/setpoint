@@ -259,6 +259,12 @@ The director mentioned wanting to enter the number of available courts when sett
 ### Button style consistency (backlog)
 All director and player-facing buttons should be standardized to a two-weight outline system (no heavy filled non-primary buttons). Would touch Director.tsx, DirectorSession.tsx, DirectorPoolPlayoff.tsx, DirectorPlayers.tsx, PlayerDashboard.tsx, Login.tsx, Claim.tsx, Players.tsx.
 
+### Setpoint Wrapped (in progress)
+Spotify-Wrapped-style year-end recap per player. Scope: `/wrapped/2026/:player_id` page + `GET /api/wrapped/2026/:player_id` backend endpoint. Aggregates 2026 sessions played, gold medals, podium finishes (place <= 4), best teammate, top nemesis, and win-rate percentile vs other 2026 players. Pulls photos from `session_media` for podium sessions. Public link.
+
+### YouTube channel import
+`scripts/import_youtube_videos.py` ingests revco game videos from a public YouTube channel into `session_media`. Matches titles with pattern `revco <date> game N` to Setpoint sessions by date. Requires `YOUTUBE_API_KEY` in `backend/.env` (free YouTube Data API v3 key from Google Cloud Console). Rules: skips any session that already has YouTube media (append protection); never sets `is_featured`.
+
 ### Automated tests
 There are currently no automated tests. Backend logic is verified via the FastAPI docs UI (`/docs`) and manual scripts in `scripts/`. Before pushing, always run `npm run build` in `frontend/` to catch TypeScript errors.
 
