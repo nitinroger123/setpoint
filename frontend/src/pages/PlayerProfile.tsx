@@ -85,6 +85,25 @@ export default function PlayerProfile() {
         </div>
       </div>
 
+      {/* ── Setpoint Wrapped banner — only if the player has 2026 revco activity ── */}
+      {seriesGroups.some(g => g.sessions.some(s => s.date?.startsWith('2026-'))) && (
+        <Link
+          to={`/wrapped/2026/${player.id}`}
+          className="block bg-primary text-cream-light rounded-xl p-5 hover:opacity-90 transition-opacity"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <p className="text-xs uppercase tracking-[0.25em] text-cream-light/60 mb-1">Setpoint Wrapped</p>
+              <p className="text-2xl font-extrabold">2026 recap</p>
+              <p className="text-sm text-cream-light/70 mt-1">
+                Year-end stats, best teammates, nemeses, and shareable story cards.
+              </p>
+            </div>
+            <span className="text-3xl shrink-0">🎁</span>
+          </div>
+        </Link>
+      )}
+
       {/* ── Series cards ── */}
       {seriesGroups.length === 0 ? (
         <div className="text-center py-12 text-gray-400 border rounded-xl">
